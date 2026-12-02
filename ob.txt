@@ -1,0 +1,526 @@
+//@version=6
+// Version: 1.0.0
+indicator("Displacement Order Block v1.0.0", shorttitle="OB v1.0.0", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500, max_bars_back=100)
+
+// ============================================================================
+// 1. CẤU HÌNH NHẬN DIỆN LỰC ĐẨY SAU ORDER BLOCK (DISPLACEMENT / IMPULSE)
+// ============================================================================
+grp_disp = "1. Lực đẩy mạnh sau Order Block (Displacement)"
+maxImpulseBars = input.int(3, "Số nến lực đẩy tối đa (1–5)", minval=1, maxval=5, tooltip="Số nến cùng chiều tối đa ngay sau Order Block được tính vào nhịp bứt phá mạnh.", group=grp_disp)
+atrLen         = input.int(14, "Chu kỳ ATR", minval=1, maxval=200, group=grp_disp)
+dispAtrMult    = input.float(1.5, "Độ mạnh nhịp đẩy tối thiểu (x ATR)", minval=0.3, maxval=10.0, step=0.1, tooltip="Tổng biên độ thân nến của nhịp bứt phá ngay sau OB phải >= giá trị này nhân ATR.", group=grp_disp)
+minBodyPct     = input.float(55.0, "Tỷ lệ thân nến tối thiểu (%)", minval=20.0, maxval=95.0, step=5.0, tooltip="Tỷ lệ Tổng thân nến / Tổng biên độ (High-Low) của nhịp đẩy để lọc nến râu dài yếu lực.", group=grp_disp)
+requireFVG     = input.bool(true, "Bắt buộc có Imbalance / FVG sau OB", tooltip="Yêu cầu có khoảng trống giá (Fair Value Gap) hình thành ngay trong nhịp bứt phá sau OB.", group=grp_disp)
+fvgMinAtr      = input.float(0.0, "Độ rộng FVG tối thiểu (x ATR)", minval=0.0, maxval=3.0, step=0.05, tooltip="0 = Chỉ cần tồn tại FVG dương (> 0). Tăng giá trị để chỉ lọc các FVG lớn.", group=grp_disp)
+useVolFilter   = input.bool(false, "Lọc theo Volume đột biến", inline="vol", group=grp_disp)
+volLen         = input.int(20, "MA", minval=2, maxval=200, inline="vol", group=grp_disp)
+volMult        = input.float(1.3, "x", minval=0.5, maxval=10.0, step=0.1, inline="vol", tooltip="Yêu cầu volume lớn nhất trong nhịp đẩy >= bội số Volume MA.", group=grp_disp)
+
+// ============================================================================
+// 2. CẤU HÌNH CẤU TRÚC THỊ TRƯỜNG & NẾN ORDER BLOCK
+// ============================================================================
+grp_struct = "2. Cấu trúc (BOS) & Vùng nến Order Block"
+requireBOS   = input.bool(true, "Bắt buộc phá vỡ cấu trúc gần nhất (BOS)", tooltip="Nhịp đẩy sau OB phải phá qua đỉnh/đáy cấu trúc trước đó để lọc các vùng tích lũy nhiễu.", group=grp_struct)
+bosMethod    = input.string("Swing Pivot (SMC)", "Phương pháp xác nhận BOS", options=["Swing Pivot (SMC)", "Đỉnh/Đáy cục bộ (Lookback)"], tooltip="Swing Pivot: phá qua đỉnh/đáy swing chuẩn SMC.\nĐỉnh/Đáy cục bộ: phá qua mức cao/thấp nhất trong N nến trước OB.", group=grp_struct)
+swingLen     = input.int(5, "Độ dài Swing / Lookback BOS", minval=2, maxval=50, tooltip="Với Swing Pivot: số nến trái/phải tạo Pivot (mặc định 5).\nVới Đỉnh/Đáy cục bộ: nhìn lùi 2 x giá trị này trước OB.", group=grp_struct)
+bosConfType  = input.string("Đóng nến (Close)", "Kiểu xác nhận phá vỡ BOS", options=["Đóng nến (Close)", "Râu nến (Wick)"], group=grp_struct)
+obCandleMode = input.string("Nến ngược chiều cuối cùng", "Chọn nến Order Block", options=["Nến ngược chiều cuối cùng", "Nến cực trị (Đáy/Đỉnh vùng nền)"], tooltip="Nến ngược chiều cuối cùng: nến giảm cuối trước nhịp tăng (hoặc nến tăng cuối trước nhịp giảm).\nNến cực trị: nến có Low thấp nhất / High cao nhất trong vùng nền trước nhịp đẩy.", group=grp_struct)
+obSearchBars = input.int(3, "Số nến tìm ngược lại cho OB", minval=1, maxval=5, tooltip="Số nến tối đa nhìn ngược ngay trước nhịp đẩy để tìm nến OB chuẩn.", group=grp_struct)
+obZoneMode   = input.string("Full Candle (High - Low)", "Biên độ hộp Order Block", options=["Full Candle (High - Low)", "Body Only (Open - Close)", "Auto (Body nếu nến quá dài)"], group=grp_struct)
+
+// ============================================================================
+// 3. QUẢN LÝ VÒNG ĐỜI & HIỂN THỊ
+// ============================================================================
+grp_life = "3. Quản lý vòng đời & Mitigation"
+mitigationMode = input.string("Chạm mép OB (Wick Touch)", "Điều kiện kết thúc (Mitigation)", options=["Chạm mép OB (Wick Touch)", "Chạm 50% (Midline / EQ)", "Đóng nến phá thủng (Invalidated)"], tooltip="Chạm mép OB: Đánh dấu đã retest ngay khi giá chạm hộp.\nChạm 50%: Kết thúc khi giá chạm đường nét đứt 50%.\nĐóng nến phá thủng: Giữ hộp hoạt động qua nhiều lần retest cho tới khi đóng nến xuyên thủng.", group=grp_life)
+showMitigated  = input.bool(true, "Giữ hiển thị OB lịch sử đã Retest / Kết thúc", tooltip="Bật để giữ lại hộp OB đã retest ở dạng làm mờ và dừng tại nến retest. Tắt để xóa ngay khi kết thúc.", group=grp_life)
+showBullOB     = input.bool(true, "Hiển thị Bullish Order Block (Tăng)", group=grp_life)
+showBearOB     = input.bool(true, "Hiển thị Bearish Order Block (Giảm)", group=grp_life)
+maxOBCount     = input.int(25, "Số lượng OB tối đa trên biểu đồ", minval=2, maxval=100, group=grp_life)
+extendRight    = input.int(10, "Kéo dài hộp Active sang phải (nến)", minval=0, maxval=50, group=grp_life)
+
+grp_vis = "4. Màu sắc & Hiển thị trực quan"
+bullFillCol    = input.color(color.new(#26a69a, 82), "Bullish OB - Nền", inline="bullc", group=grp_vis)
+bullBorderCol  = input.color(color.new(#26a69a, 35), "Viền", inline="bullc", group=grp_vis)
+bullMidCol     = input.color(color.new(#26a69a, 25), "Đường 50%", inline="bullc", group=grp_vis)
+bearFillCol    = input.color(color.new(#ef5350, 82), "Bearish OB - Nền", inline="bearc", group=grp_vis)
+bearBorderCol  = input.color(color.new(#ef5350, 35), "Viền", inline="bearc", group=grp_vis)
+bearMidCol     = input.color(color.new(#ef5350, 25), "Đường 50%", inline="bearc", group=grp_vis)
+showMidline    = input.bool(true, "Hiển thị đường nét đứt 50% (EQ)", group=grp_vis)
+showObText     = input.bool(false, "Hiển thị nhãn chữ trong hộp (OB)", group=grp_vis)
+showRetestMark = input.bool(true, "Đánh dấu mũi tên khi giá chạm Retest OB", group=grp_vis)
+showBosLine    = input.bool(false, "Hiển thị đường phá vỡ cấu trúc (BOS)", group=grp_vis)
+
+// ============================================================================
+// 4. KHAI BÁO KIỂU DỮ LIỆU & CHỈ SỐ TOÀN CỤC
+// ============================================================================
+type OrderBlock
+    bool  isBull
+    int   obBar
+    int   confirmBar
+    float top
+    float bottom
+    float mid
+    bool  active
+    bool  retested
+    bool  broken
+    box   bx
+    line  midLine
+
+var array<OrderBlock> obList = array.new<OrderBlock>()
+var int lastBullObBar = na
+var int lastBearObBar = na
+
+float atrVal = ta.atr(atrLen)
+float volMA  = ta.sma(volume, volLen)
+
+int localLookback = math.max(2, swingLen * 2)
+float localHighest = ta.highest(high, localLookback)
+float localLowest  = ta.lowest(low, localLookback)
+
+// --- Theo dõi Swing High / Swing Low chuẩn SMC ---
+float pivHi = ta.pivothigh(high, swingLen, swingLen)
+float pivLo = ta.pivotlow(low, swingLen, swingLen)
+
+var float lastSwingHigh     = na
+var int   lastSwingHighBar  = na
+var int   swingHighBreakBar = na
+
+var float lastSwingLow      = na
+var int   lastSwingLowBar   = na
+var int   swingLowBreakBar  = na
+
+if not na(pivHi)
+    lastSwingHigh     := pivHi
+    lastSwingHighBar  := bar_index - swingLen
+    swingHighBreakBar := na
+
+if not na(pivLo)
+    lastSwingLow     := pivLo
+    lastSwingLowBar  := bar_index - swingLen
+    swingLowBreakBar := na
+
+float breakSrcHigh = bosConfType == "Đóng nến (Close)" ? close : high
+float breakSrcLow  = bosConfType == "Đóng nến (Close)" ? close : low
+
+if barstate.isconfirmed
+    if not na(lastSwingHigh) and na(swingHighBreakBar) and breakSrcHigh > lastSwingHigh
+        swingHighBreakBar := bar_index
+    if not na(lastSwingLow) and na(swingLowBreakBar) and breakSrcLow < lastSwingLow
+        swingLowBreakBar := bar_index
+
+// ============================================================================
+// 5. HÀM PHỤ TRỢ TẠO / XÓA / CẬP NHẬT ORDER BLOCK
+// ============================================================================
+calcObZone(int off, float atr) =>
+    float h = high[off]
+    float l = low[off]
+    float bTop = math.max(open[off], close[off])
+    float bBot = math.min(open[off], close[off])
+    float zTop = h
+    float zBot = l
+    if obZoneMode == "Body Only (Open - Close)"
+        zTop := bTop > bBot ? bTop : h
+        zBot := bTop > bBot ? bBot : l
+    else if obZoneMode == "Auto (Body nếu nến quá dài)"
+        bool tooWide = not na(atr) and atr > 0 and (h - l) > atr * 1.8
+        zTop := (tooWide and bTop > bBot) ? bTop : h
+        zBot := (tooWide and bTop > bBot) ? bBot : l
+    [zTop, zBot]
+
+deleteObVisuals(OrderBlock ob) =>
+    if not na(ob.bx)
+        box.delete(ob.bx)
+    if not na(ob.midLine)
+        line.delete(ob.midLine)
+
+trimObList() =>
+    while array.size(obList) > maxOBCount
+        int removeIdx = 0
+        // Ưu tiên xóa OB cũ đã kết thúc trước khi xóa OB đang hoạt động
+        int sz = array.size(obList)
+        for i = 0 to sz - 1
+            OrderBlock item = array.get(obList, i)
+            if not item.active
+                removeIdx := i
+                break
+        OrderBlock victim = array.remove(obList, removeIdx)
+        deleteObVisuals(victim)
+
+hasExistingObAt(bool isBull, int obBarIdx) =>
+    bool found = false
+    int sz = array.size(obList)
+    if sz > 0
+        for i = 0 to sz - 1
+            OrderBlock item = array.get(obList, i)
+            if item.isBull == isBull and item.obBar == obBarIdx
+                found := true
+                break
+    found
+
+createOrderBlock(bool isBull, int obBarIdx, float zTop, float zBot) =>
+    float zMid = (zTop + zBot) * 0.5
+    color fCol = isBull ? bullFillCol : bearFillCol
+    color bCol = isBull ? bullBorderCol : bearBorderCol
+    color mCol = isBull ? bullMidCol : bearMidCol
+    int rightIdx = bar_index + extendRight
+    string txt = showObText ? (isBull ? "Bull OB" : "Bear OB") : ""
+
+    box bx = box.new(
+         left=obBarIdx,
+         top=zTop,
+         right=rightIdx,
+         bottom=zBot,
+         border_color=bCol,
+         border_width=1,
+         bgcolor=fCol,
+         text=txt,
+         text_size=size.tiny,
+         text_color=bCol,
+         text_halign=text.align_right,
+         text_valign=text.align_center
+     )
+
+    line ml = na
+    if showMidline
+        ml := line.new(
+             x1=obBarIdx,
+             y1=zMid,
+             x2=rightIdx,
+             y2=zMid,
+             color=mCol,
+             style=line.style_dashed,
+             width=1
+         )
+
+    OrderBlock newOb = OrderBlock.new(
+         isBull=isBull,
+         obBar=obBarIdx,
+         confirmBar=bar_index,
+         top=zTop,
+         bottom=zBot,
+         mid=zMid,
+         active=true,
+         retested=false,
+         broken=false,
+         bx=bx,
+         midLine=ml
+     )
+    array.push(obList, newOb)
+    trimObList()
+
+// ============================================================================
+// 6. LOGIC PHÁT HIỆN BULLISH & BEARISH DISPLACEMENT ORDER BLOCK
+// ============================================================================
+bool newBullOB = false
+bool newBearOB = false
+float newBullTop = na
+float newBullBot = na
+float newBearTop = na
+float newBearBot = na
+
+int minBarsRequired = math.max(atrLen, localLookback) + maxImpulseBars + obSearchBars + 2
+
+if barstate.isconfirmed and bar_index > minBarsRequired and not na(atrVal) and atrVal > 0
+    // ------------------------------------------------------------------------
+    // A. BULLISH ORDER BLOCK (Giá tăng mạnh ngay sau OB)
+    // ------------------------------------------------------------------------
+    if showBullOB
+        int bullEndOff = na
+        if close[0] > open[0]
+            bullEndOff := 0
+        else if requireFVG and close[1] > open[1]
+            bullEndOff := 1
+
+        if not na(bullEndOff)
+            int pushStart = bullEndOff
+            if maxImpulseBars > 1
+                for step = 1 to maxImpulseBars - 1
+                    int idx = bullEndOff + step
+                    if close[idx] > open[idx]
+                        pushStart := idx
+                    else
+                        break
+
+            bool isTrueStart = close[pushStart + 1] <= open[pushStart + 1]
+
+            float netMove   = close[bullEndOff] - open[pushStart]
+            float sumBody   = 0.0
+            float sumRange  = 0.0
+            float maxBarVol = 0.0
+            for k = bullEndOff to pushStart
+                sumBody   += math.max(0.0, close[k] - open[k])
+                sumRange  += (high[k] - low[k])
+                maxBarVol := math.max(maxBarVol, volume[k])
+
+            float bodyRatio = sumRange > 0 ? (sumBody / sumRange) * 100.0 : 0.0
+            bool condMove   = netMove >= atrVal * dispAtrMult
+            bool condBody   = bodyRatio >= minBodyPct
+            bool condVol    = not useVolFilter or (not na(volMA) and volMA > 0 and maxBarVol >= volMA * volMult)
+
+            // Kiểm tra FVG (Imbalance) tạo bởi nến lực đẩy
+            bool hasFVG = false
+            for k = 0 to pushStart
+                int midIdx = k + 1
+                if midIdx >= bullEndOff and midIdx <= pushStart
+                    if (low[k] - high[k + 2]) > atrVal * fvgMinAtr
+                        hasFVG := true
+                        break
+            bool condFVG = not requireFVG or hasFVG
+
+            if isTrueStart and condMove and condBody and condVol and condFVG
+                // Tìm nến OB ngay trước nhịp tăng
+                int obOff = pushStart + 1
+                if obCandleMode == "Nến ngược chiều cuối cùng"
+                    bool foundOpp = false
+                    for s = 1 to obSearchBars
+                        int cIdx = pushStart + s
+                        if close[cIdx] < open[cIdx]
+                            obOff := cIdx
+                            foundOpp := true
+                            break
+                    if not foundOpp
+                        float minL = low[pushStart + 1]
+                        obOff := pushStart + 1
+                        if obSearchBars > 1
+                            for s = 2 to obSearchBars
+                                int cIdx = pushStart + s
+                                if low[cIdx] < minL
+                                    minL := low[cIdx]
+                                    obOff := cIdx
+                else
+                    float minL = low[pushStart + 1]
+                    obOff := pushStart + 1
+                    if obSearchBars > 1
+                        for s = 2 to obSearchBars
+                            int cIdx = pushStart + s
+                            if low[cIdx] < minL
+                                minL := low[cIdx]
+                                obOff := cIdx
+
+                int obBarIdx = bar_index - obOff
+                [zTop, zBot] = calcObZone(obOff, atrVal)
+
+                // Kiểm tra điều kiện phá vỡ cấu trúc (BOS)
+                bool condBOS = true
+                float bosPrice = na
+                int bosStartBar = na
+                if requireBOS
+                    if bosMethod == "Swing Pivot (SMC)"
+                        condBOS := (
+                             not na(lastSwingHigh) and not na(swingHighBreakBar) and not na(lastSwingHighBar)
+                             and swingHighBreakBar >= (bar_index - pushStart)
+                             and swingHighBreakBar <= (bar_index - bullEndOff)
+                             and lastSwingHighBar < obBarIdx
+                             and zBot < lastSwingHigh
+                             and close[obOff] <= lastSwingHigh
+                         )
+                        bosPrice := lastSwingHigh
+                        bosStartBar := lastSwingHighBar
+                    else
+                        float prevLocalHi = localHighest[obOff + 1]
+                        float refBreak = bosConfType == "Đóng nến (Close)" ? close[bullEndOff] : high[bullEndOff]
+                        condBOS := not na(prevLocalHi) and refBreak > prevLocalHi and close[obOff] <= prevLocalHi
+                        bosPrice := prevLocalHi
+                        bosStartBar := obBarIdx - localLookback
+
+                bool notDup = (na(lastBullObBar) or lastBullObBar != obBarIdx) and not hasExistingObAt(true, obBarIdx)
+                if condBOS and zTop > zBot and notDup
+                    createOrderBlock(true, obBarIdx, zTop, zBot)
+                    lastBullObBar := obBarIdx
+                    newBullOB     := true
+                    newBullTop    := zTop
+                    newBullBot    := zBot
+                    if showBosLine and requireBOS and not na(bosPrice) and not na(bosStartBar)
+                        line.new(bosStartBar, bosPrice, bar_index - bullEndOff, bosPrice, color=bullBorderCol, style=line.style_dotted, width=1)
+
+    // ------------------------------------------------------------------------
+    // B. BEARISH ORDER BLOCK (Giá giảm mạnh ngay sau OB)
+    // ------------------------------------------------------------------------
+    if showBearOB
+        int bearEndOff = na
+        if close[0] < open[0]
+            bearEndOff := 0
+        else if requireFVG and close[1] < open[1]
+            bearEndOff := 1
+
+        if not na(bearEndOff)
+            int pushStart = bearEndOff
+            if maxImpulseBars > 1
+                for step = 1 to maxImpulseBars - 1
+                    int idx = bearEndOff + step
+                    if close[idx] < open[idx]
+                        pushStart := idx
+                    else
+                        break
+
+            bool isTrueStart = close[pushStart + 1] >= open[pushStart + 1]
+
+            float netMove   = open[pushStart] - close[bearEndOff]
+            float sumBody   = 0.0
+            float sumRange  = 0.0
+            float maxBarVol = 0.0
+            for k = bearEndOff to pushStart
+                sumBody   += math.max(0.0, open[k] - close[k])
+                sumRange  += (high[k] - low[k])
+                maxBarVol := math.max(maxBarVol, volume[k])
+
+            float bodyRatio = sumRange > 0 ? (sumBody / sumRange) * 100.0 : 0.0
+            bool condMove   = netMove >= atrVal * dispAtrMult
+            bool condBody   = bodyRatio >= minBodyPct
+            bool condVol    = not useVolFilter or (not na(volMA) and volMA > 0 and maxBarVol >= volMA * volMult)
+
+            // Kiểm tra FVG giảm (Imbalance) tạo bởi nến lực đẩy
+            bool hasFVG = false
+            for k = 0 to pushStart
+                int midIdx = k + 1
+                if midIdx >= bearEndOff and midIdx <= pushStart
+                    if (low[k + 2] - high[k]) > atrVal * fvgMinAtr
+                        hasFVG := true
+                        break
+            bool condFVG = not requireFVG or hasFVG
+
+            if isTrueStart and condMove and condBody and condVol and condFVG
+                // Tìm nến OB ngay trước nhịp giảm
+                int obOff = pushStart + 1
+                if obCandleMode == "Nến ngược chiều cuối cùng"
+                    bool foundOpp = false
+                    for s = 1 to obSearchBars
+                        int cIdx = pushStart + s
+                        if close[cIdx] > open[cIdx]
+                            obOff := cIdx
+                            foundOpp := true
+                            break
+                    if not foundOpp
+                        float maxH = high[pushStart + 1]
+                        obOff := pushStart + 1
+                        if obSearchBars > 1
+                            for s = 2 to obSearchBars
+                                int cIdx = pushStart + s
+                                if high[cIdx] > maxH
+                                    maxH := high[cIdx]
+                                    obOff := cIdx
+                else
+                    float maxH = high[pushStart + 1]
+                    obOff := pushStart + 1
+                    if obSearchBars > 1
+                        for s = 2 to obSearchBars
+                            int cIdx = pushStart + s
+                            if high[cIdx] > maxH
+                                maxH := high[cIdx]
+                                obOff := cIdx
+
+                int obBarIdx = bar_index - obOff
+                [zTop, zBot] = calcObZone(obOff, atrVal)
+
+                // Kiểm tra điều kiện phá vỡ cấu trúc (BOS)
+                bool condBOS = true
+                float bosPrice = na
+                int bosStartBar = na
+                if requireBOS
+                    if bosMethod == "Swing Pivot (SMC)"
+                        condBOS := (
+                             not na(lastSwingLow) and not na(swingLowBreakBar) and not na(lastSwingLowBar)
+                             and swingLowBreakBar >= (bar_index - pushStart)
+                             and swingLowBreakBar <= (bar_index - bearEndOff)
+                             and lastSwingLowBar < obBarIdx
+                             and zTop > lastSwingLow
+                             and close[obOff] >= lastSwingLow
+                         )
+                        bosPrice := lastSwingLow
+                        bosStartBar := lastSwingLowBar
+                    else
+                        float prevLocalLo = localLowest[obOff + 1]
+                        float refBreak = bosConfType == "Đóng nến (Close)" ? close[bearEndOff] : low[bearEndOff]
+                        condBOS := not na(prevLocalLo) and refBreak < prevLocalLo and close[obOff] >= prevLocalLo
+                        bosPrice := prevLocalLo
+                        bosStartBar := obBarIdx - localLookback
+
+                bool notDup = (na(lastBearObBar) or lastBearObBar != obBarIdx) and not hasExistingObAt(false, obBarIdx)
+                if condBOS and zTop > zBot and notDup
+                    createOrderBlock(false, obBarIdx, zTop, zBot)
+                    lastBearObBar := obBarIdx
+                    newBearOB     := true
+                    newBearTop    := zTop
+                    newBearBot    := zBot
+                    if showBosLine and requireBOS and not na(bosPrice) and not na(bosStartBar)
+                        line.new(bosStartBar, bosPrice, bar_index - bearEndOff, bosPrice, color=bearBorderCol, style=line.style_dotted, width=1)
+
+// ============================================================================
+// 7. CẬP NHẬT TRẠNG THÁI, RETEST & MITIGATION CHO CÁC OB ĐANG HOẠT ĐỘNG
+// ============================================================================
+bool bullRetestTrig = false
+bool bearRetestTrig = false
+
+if array.size(obList) > 0
+    for i = array.size(obList) - 1 to 0
+        OrderBlock ob = array.get(obList, i)
+        if ob.active
+            int curRight = bar_index + extendRight
+            if not na(ob.bx)
+                box.set_right(ob.bx, curRight)
+            if not na(ob.midLine)
+                line.set_x2(ob.midLine, curRight)
+
+            // Chỉ kiểm tra chạm / phá vỡ ở các nến sau khi OB đã xác nhận
+            if bar_index > ob.confirmBar
+                bool touchedEdge = ob.isBull ? (low <= ob.top) : (high >= ob.bottom)
+                bool touchedMid  = ob.isBull ? (low <= ob.mid) : (high >= ob.mid)
+                bool closedBreak = barstate.isconfirmed and (ob.isBull ? (close < ob.bottom) : (close > ob.top))
+
+                // Ghi nhận lần chạm Retest đầu tiên
+                if touchedEdge and not ob.retested
+                    ob.retested := true
+                    if ob.isBull
+                        bullRetestTrig := true
+                    else
+                        bearRetestTrig := true
+
+                // Xác định điều kiện kết thúc hộp (Mitigated)
+                bool mitigated = false
+                if mitigationMode == "Chạm mép OB (Wick Touch)"
+                    mitigated := touchedEdge or closedBreak
+                else if mitigationMode == "Chạm 50% (Midline / EQ)"
+                    mitigated := touchedMid or closedBreak
+                else
+                    mitigated := closedBreak
+
+                if mitigated
+                    ob.active := false
+                    ob.broken := closedBreak
+                    if showMitigated
+                        if not na(ob.bx)
+                            box.set_right(ob.bx, bar_index)
+                            color baseCol = ob.isBull ? bullBorderCol : bearBorderCol
+                            box.set_bgcolor(ob.bx, color.new(baseCol, 92))
+                            box.set_border_color(ob.bx, color.new(baseCol, 65))
+                            if showObText
+                                box.set_text_color(ob.bx, color.new(baseCol, 65))
+                                box.set_text(ob.bx, ob.isBull ? (ob.broken ? "Bull OB (Broken)" : "Bull OB (Tested)") : (ob.broken ? "Bear OB (Broken)" : "Bear OB (Tested)"))
+                        if not na(ob.midLine)
+                            line.set_x2(ob.midLine, bar_index)
+                            color baseCol = ob.isBull ? bullMidCol : bearMidCol
+                            line.set_color(ob.midLine, color.new(baseCol, 65))
+                    else
+                        deleteObVisuals(ob)
+                        array.remove(obList, i)
+
+// ============================================================================
+// 8. ĐÁNH DẤU RETEST & CẢNH BÁO (ALERTS)
+// ============================================================================
+plotshape(showRetestMark and bullRetestTrig, title="Bullish OB Retest", style=shape.triangleup, location=location.belowbar, color=bullBorderCol, size=size.tiny)
+plotshape(showRetestMark and bearRetestTrig, title="Bearish OB Retest", style=shape.triangledown, location=location.abovebar, color=bearBorderCol, size=size.tiny)
+
+if newBullOB
+    alert("Bullish Order Block mới trên " + syminfo.ticker + " [" + str.tostring(newBullBot, format.mintick) + " - " + str.tostring(newBullTop, format.mintick) + "]", alert.freq_once_per_bar_close)
+if newBearOB
+    alert("Bearish Order Block mới trên " + syminfo.ticker + " [" + str.tostring(newBearBot, format.mintick) + " - " + str.tostring(newBearTop, format.mintick) + "]", alert.freq_once_per_bar_close)
+if bullRetestTrig
+    alert("Giá quay lại Retest Bullish Order Block trên " + syminfo.ticker, alert.freq_once_per_bar)
+if bearRetestTrig
+    alert("Giá quay lại Retest Bearish Order Block trên " + syminfo.ticker, alert.freq_once_per_bar)
+
+alertcondition(newBullOB, title="Bullish OB Mới", message="Bullish Order Block mới vừa hình thành trên {{ticker}} ({{interval}})")
+alertcondition(newBearOB, title="Bearish OB Mới", message="Bearish Order Block mới vừa hình thành trên {{ticker}} ({{interval}})")
+alertcondition(bullRetestTrig, title="Retest Bullish OB", message="Giá đang chạm vùng Bullish Order Block trên {{ticker}} ({{interval}})")
+alertcondition(bearRetestTrig, title="Retest Bearish OB", message="Giá đang chạm vùng Bearish Order Block trên {{ticker}} ({{interval}})")
