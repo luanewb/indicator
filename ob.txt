@@ -1,6 +1,6 @@
 //@version=6
-// Version: 1.0.0
-indicator("Displacement Order Block v1.0.0", shorttitle="OB v1.0.0", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500, max_bars_back=100)
+// Version: 1.0.1
+indicator("Displacement Order Block v1.0.1", shorttitle="OB v1.0.1", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500, max_bars_back=100)
 
 // ============================================================================
 // 1. CẤU HÌNH NHẬN DIỆN LỰC ĐẨY SAU ORDER BLOCK (DISPLACEMENT / IMPULSE)
@@ -27,6 +27,14 @@ bosConfType  = input.string("Đóng nến (Close)", "Kiểu xác nhận phá v�
 obCandleMode = input.string("Nến ngược chiều cuối cùng", "Chọn nến Order Block", options=["Nến ngược chiều cuối cùng", "Nến cực trị (Đáy/Đỉnh vùng nền)"], tooltip="Nến ngược chiều cuối cùng: nến giảm cuối trước nhịp tăng (hoặc nến tăng cuối trước nhịp giảm).\nNến cực trị: nến có Low thấp nhất / High cao nhất trong vùng nền trước nhịp đẩy.", group=grp_struct)
 obSearchBars = input.int(3, "Số nến tìm ngược lại cho OB", minval=1, maxval=5, tooltip="Số nến tối đa nhìn ngược ngay trước nhịp đẩy để tìm nến OB chuẩn.", group=grp_struct)
 obZoneMode   = input.string("Full Candle (High - Low)", "Biên độ hộp Order Block", options=["Full Candle (High - Low)", "Body Only (Open - Close)", "Auto (Body nếu nến quá dài)"], group=grp_struct)
+
+// ============================================================================
+// 2B. BỘ LỌC QUÉT RÂU NẾN (WICK SWEEP / INVALID OB FILTER)
+// ============================================================================
+grp_wick = "2B. Bộ lọc loại bỏ OB bị quét râu nến"
+skipBar3Retest       = input.bool(true, "Bỏ qua nếu Nến 3 quét lại râu OB (TH1)", tooltip="Bullish OB (nến đỏ): Nến 2 xanh đóng vượt đỉnh râu nến đỏ, nhưng Nến 3 có râu dưới quét chạm lại đỉnh râu nến đỏ -> Bỏ qua.\nBearish OB (nến xanh): ngược lại.", group=grp_wick)
+skipBar2Sweep        = input.bool(true, "Bỏ qua nếu Nến 2 quét vượt râu cực trị OB (TH2)", tooltip="Bearish OB (nến xanh): Nến 2 đỏ có râu trên quét vượt đỉnh râu nến xanh rồi mới sập -> Bỏ qua.\nBullish OB (nến đỏ): Nến 2 xanh có râu dưới quét vượt đáy râu nến đỏ rồi mới tăng -> Bỏ qua.", group=grp_wick)
+skipLongBreakoutWick = input.bool(false, "Bỏ qua nếu râu cây bứt phá dài hơn cây OB (TH3)", tooltip="Bỏ qua OB nếu bất kỳ cây nến nào trong nhịp bứt phá có râu nến dài hơn toàn bộ chiều dài (High - Low) của cây nến Order Block.", group=grp_wick)
 
 // ============================================================================
 // 3. QUẢN LÝ VÒNG ĐỜI & HIỂN THỊ
@@ -61,6 +69,9 @@ type OrderBlock
     float top
     float bottom
     float mid
+    float obHigh
+    float obLow
+    bool  bar2BrokeOb
     bool  active
     bool  retested
     bool  broken
@@ -158,7 +169,7 @@ hasExistingObAt(bool isBull, int obBarIdx) =>
                 break
     found
 
-createOrderBlock(bool isBull, int obBarIdx, float zTop, float zBot) =>
+createOrderBlock(bool isBull, int obBarIdx, float zTop, float zBot, float obHi, float obLo, bool bar2Broke) =>
     float zMid = (zTop + zBot) * 0.5
     color fCol = isBull ? bullFillCol : bearFillCol
     color bCol = isBull ? bullBorderCol : bearBorderCol
@@ -200,6 +211,9 @@ createOrderBlock(bool isBull, int obBarIdx, float zTop, float zBot) =>
          top=zTop,
          bottom=zBot,
          mid=zMid,
+         obHigh=obHi,
+         obLow=obLo,
+         bar2BrokeOb=bar2Broke,
          active=true,
          retested=false,
          broken=false,
@@ -300,6 +314,24 @@ if barstate.isconfirmed and bar_index > minBarsRequired and not na(atrVal) and a
 
                 int obBarIdx = bar_index - obOff
                 [zTop, zBot] = calcObZone(obOff, atrVal)
+                float obFullRange = high[obOff] - low[obOff]
+
+                // Kiểm tra bộ lọc quét râu nến (TH1, TH2, TH3)
+                int bar2Off = obOff - 1
+                bool bar2BrokeOb = close[bar2Off] > open[bar2Off] and close[bar2Off] > high[obOff]
+                bool failBar2Sweep = skipBar2Sweep and (low[bar2Off] < low[obOff])
+                bool failBar3Retest = false
+                if skipBar3Retest and obOff >= 2 and bar2BrokeOb
+                    failBar3Retest := low[obOff - 2] <= high[obOff]
+                bool failLongWick = false
+                if skipLongBreakoutWick and obFullRange > 0
+                    for k = bullEndOff to pushStart
+                        float uWick = high[k] - math.max(open[k], close[k])
+                        float lWick = math.min(open[k], close[k]) - low[k]
+                        if math.max(uWick, lWick) > obFullRange
+                            failLongWick := true
+                            break
+                bool condWickClean = not failBar2Sweep and not failBar3Retest and not failLongWick
 
                 // Kiểm tra điều kiện phá vỡ cấu trúc (BOS)
                 bool condBOS = true
@@ -325,8 +357,8 @@ if barstate.isconfirmed and bar_index > minBarsRequired and not na(atrVal) and a
                         bosStartBar := obBarIdx - localLookback
 
                 bool notDup = (na(lastBullObBar) or lastBullObBar != obBarIdx) and not hasExistingObAt(true, obBarIdx)
-                if condBOS and zTop > zBot and notDup
-                    createOrderBlock(true, obBarIdx, zTop, zBot)
+                if condWickClean and condBOS and zTop > zBot and notDup
+                    createOrderBlock(true, obBarIdx, zTop, zBot, high[obOff], low[obOff], bar2BrokeOb)
                     lastBullObBar := obBarIdx
                     newBullOB     := true
                     newBullTop    := zTop
@@ -412,6 +444,24 @@ if barstate.isconfirmed and bar_index > minBarsRequired and not na(atrVal) and a
 
                 int obBarIdx = bar_index - obOff
                 [zTop, zBot] = calcObZone(obOff, atrVal)
+                float obFullRange = high[obOff] - low[obOff]
+
+                // Kiểm tra bộ lọc quét râu nến (TH1, TH2, TH3)
+                int bar2Off = obOff - 1
+                bool bar2BrokeOb = close[bar2Off] < open[bar2Off] and close[bar2Off] < low[obOff]
+                bool failBar2Sweep = skipBar2Sweep and (high[bar2Off] > high[obOff])
+                bool failBar3Retest = false
+                if skipBar3Retest and obOff >= 2 and bar2BrokeOb
+                    failBar3Retest := high[obOff - 2] >= low[obOff]
+                bool failLongWick = false
+                if skipLongBreakoutWick and obFullRange > 0
+                    for k = bearEndOff to pushStart
+                        float uWick = high[k] - math.max(open[k], close[k])
+                        float lWick = math.min(open[k], close[k]) - low[k]
+                        if math.max(uWick, lWick) > obFullRange
+                            failLongWick := true
+                            break
+                bool condWickClean = not failBar2Sweep and not failBar3Retest and not failLongWick
 
                 // Kiểm tra điều kiện phá vỡ cấu trúc (BOS)
                 bool condBOS = true
@@ -437,8 +487,8 @@ if barstate.isconfirmed and bar_index > minBarsRequired and not na(atrVal) and a
                         bosStartBar := obBarIdx - localLookback
 
                 bool notDup = (na(lastBearObBar) or lastBearObBar != obBarIdx) and not hasExistingObAt(false, obBarIdx)
-                if condBOS and zTop > zBot and notDup
-                    createOrderBlock(false, obBarIdx, zTop, zBot)
+                if condWickClean and condBOS and zTop > zBot and notDup
+                    createOrderBlock(false, obBarIdx, zTop, zBot, high[obOff], low[obOff], bar2BrokeOb)
                     lastBearObBar := obBarIdx
                     newBearOB     := true
                     newBearTop    := zTop
@@ -464,6 +514,19 @@ if array.size(obList) > 0
 
             // Chỉ kiểm tra chạm / phá vỡ ở các nến sau khi OB đã xác nhận
             if bar_index > ob.confirmBar
+                // TH1 (khi OB được tạo sớm ở Nến 2): nếu Nến 3 quét lại râu OB thì hủy bỏ OB luôn
+                bool cancelOnBar3 = (
+                     skipBar3Retest
+                     and ob.confirmBar == ob.obBar + 1
+                     and bar_index == ob.obBar + 2
+                     and ob.bar2BrokeOb
+                     and (ob.isBull ? (low <= ob.obHigh) : (high >= ob.obLow))
+                 )
+                if cancelOnBar3
+                    deleteObVisuals(ob)
+                    array.remove(obList, i)
+                    continue
+
                 bool touchedEdge = ob.isBull ? (low <= ob.top) : (high >= ob.bottom)
                 bool touchedMid  = ob.isBull ? (low <= ob.mid) : (high >= ob.mid)
                 bool closedBreak = barstate.isconfirmed and (ob.isBull ? (close < ob.bottom) : (close > ob.top))
